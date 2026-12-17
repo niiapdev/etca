@@ -80,6 +80,10 @@ MODEL_DIR = ROOT / "vosk-model-small-ru-0.22"
 # ============================== НАСТРОЙКИ ================================
 VID_EXT = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".ts"}
 
+# подстроки в пути (без регистра), которые не считаем источником.
+# Дополнительно расширяется флагом --exclude ПОДСТРОКА (можно несколько раз).
+EXCLUDE_PATTERNS = ("result", "video_message")
+
 # --- видео/таймлайн ---
 W, H, FPS = 1280, 720, 30
 SR = 48000
@@ -277,6 +281,7 @@ def scan_videos():
         LOG.error(f"[!] папка с видео не найдена: {root}")
         VIDEO_FILES, _BY_REL, _BY_NAME = [], {}, defaultdict(list)
         return []
+    patterns = [pat.lower() for pat in EXCLUDE_PATTERNS if pat]
     for p in root.rglob("*"):
         try:
             if not p.is_file() or p.suffix.lower() not in VID_EXT:
@@ -284,8 +289,8 @@ def scan_videos():
             rp = p.resolve()
             if any(_is_under(rp, d) for d in ex):
                 continue
-            nm = p.name.lower()
-            if "result" in nm or "video_message" in str(p).lower():
+            rel = rp.relative_to(root).as_posix().lower()
+            if any(pat in rel for pat in patterns):
                 continue
             found.append(rp)
         except OSError:
@@ -452,10 +457,18 @@ def grab(args):
                     continue
                 rows.append((word, stored, st, en, conf))
 
+        fed = 0
+        mark = 120
         while True:
             buf = p.stdout.read(8000)
             if not buf:
                 break
+            fed += len(buf)
+            sec = fed / 32000.0
+            if sec >= mark:
+                print(f"      ... {Path(path).name[:45]}: {sec / 60:.0f} мин, слов {len(rows)}",
+                      flush=True)
+                mark += 120
             if rec.AcceptWaveform(buf):
                 take(rec.Result())
         take(rec.FinalResult())
@@ -2251,6 +2264,8 @@ def build_parser():
                    help="текст (можно несколько раз; альтернатива позиционному)")
     p.add_argument("--text-file", help="файл с текстом в UTF-8")
     p.add_argument("--videos", help="папка с сериями (переопределяет VIDEO_ROOT)")
+    p.add_argument("--exclude", action="append", default=None, metavar="ПОДСТРОКА",
+                   help="не считать источником пути, содержащие подстроку (можно несколько раз)")
     p.add_argument("--dry-run", action="store_true",
                    help="только план монтажа и покрытие, ничего не рендерить и не дослушивать")
     p.add_argument("--plan-only", action="store_true",
@@ -2284,6 +2299,8 @@ def parse_and_run(argv):
             ap.add_argument("--all", action="store_true", help="дослушать все оставшиеся серии")
             ap.add_argument("--seed", type=int, default=None)
             ap.add_argument("--videos", help="папка с сериями")
+            ap.add_argument("--exclude", action="append", default=None, metavar="ПОДСТРОКА",
+                            help="не считать источником пути, содержащие подстроку (можно несколько раз)")
             ap.add_argument("-v", "--verbose", action="store_true")
             a = ap.parse_args(argv)
             setup_logging(a.verbose)
@@ -2291,6 +2308,8 @@ def parse_and_run(argv):
         if cmd == "stats":
             ap = argparse.ArgumentParser(prog="congrats.py stats", description="Статистика базы и кэша")
             ap.add_argument("--videos", help="папка с сериями")
+            ap.add_argument("--exclude", action="append", default=None, metavar="ПОДСТРОКА",
+                            help="не считать источником пути, содержащие подстроку (можно несколько раз)")
             ap.add_argument("-v", "--verbose", action="store_true")
             a = ap.parse_args(argv)
             setup_logging(a.verbose)
@@ -2311,10 +2330,13 @@ def parse_and_run(argv):
 
 
 def run_with_paths(args, fn):
-    global VIDEO_ROOT
+    global VIDEO_ROOT, EXCLUDE_PATTERNS
     v = getattr(args, "videos", None)
     if v:
         VIDEO_ROOT = Path(v).expanduser().resolve()
+    ex = getattr(args, "exclude", None)
+    if ex:
+        EXCLUDE_PATTERNS = tuple(EXCLUDE_PATTERNS) + tuple(p for p in ex if p)
     return fn()
 
 

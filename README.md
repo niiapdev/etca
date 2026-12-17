@@ -25,6 +25,10 @@
 - `VIDEO_ROOT` — откуда берутся серии (по умолчанию
   `E:\vrode_automat_yzhe\bot2\local_out2`, рекурсивно). Переопределяется
   флагом `--videos ПУТЬ` или переменной `ANIME_VIDEO_ROOT`.
+- `EXCLUDE_PATTERNS` — подстроки путей, которые не считаются источником
+  (по умолчанию `result`, `video_message`). Дополняется флагом
+  `--exclude ПОДСТРОКА` (можно несколько раз). Например, чтобы не
+  индексировать дубли-склейки: `--exclude merged_`.
 - `ROOT` — папка скрипта; там же `voice.db`, `out/`, `cache/`, `logs/`.
 - `out/`, `cache/`, `logs/` **никогда** не используются как источник видео,
   даже если лежат внутри `VIDEO_ROOT`.
@@ -54,8 +58,11 @@ python congrats.py "привет как дела" --no-stems --no-autolisten --s
 python congrats.py index 10
 python congrats.py index --all
 
-# статистика и кэш
-python congrats.py stats
+# не индексировать дубли-склейки (пути, содержащие "merged_")
+python congrats.py index --all --exclude merged_
+
+# статистика и кэш (--exclude действует и здесь)
+python congrats.py stats --exclude merged_
 python congrats.py cache --stats
 python congrats.py cache --clear
 ```
