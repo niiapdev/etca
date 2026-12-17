@@ -118,7 +118,7 @@ SLICE_MAX_CUT_TRIM = 0.30  # макс. доля, которую можно ср�
 SLICE_PAD_S = 0.02       # запас по краям оценки среза
 USE_SPLICE = True
 SPLICE_MIN_LEN = 2
-SPLICE_MIN_SUB_LEN = 3   # кусок из середины чужого слова - не короче 3 букв
+SPLICE_MIN_SUB_LEN = 2   # кусок-подстрока чужого слова (2 буквы - только начало/конец слова)
 SPLICE_MAX_PIECES = 5
 SPLICE_TOPK = 5          # лучших нарезок из DP
 SPLICE_VARIANTS = 4      # вариантов экземпляров на одну нарезку
@@ -146,7 +146,7 @@ PHRASE_GAP_S = 0.16
 FADE_S = 0.006            # фейд на внешних границах куска
 TRIM_WIN_S = 0.02
 TRIM_MARGIN = 0.010
-TRIM_REL = 0.15           # порог обрезки = 15% от медианного уровня слова
+TRIM_REL = 0.15           # порог обрезки = 15% от медианного уровня слова (для нарезок)
 MIN_CLIP_S = 0.12
 MIN_KEEP_RATIO = 0.50     # после обрезки должно остаться >= 50% слова
 MAX_SIDE_TRIM = 0.45      # нельзя срезать больше 45% с одной стороны
@@ -154,10 +154,20 @@ MAX_GAIN_DB = 24.0        # слишком тихий кусок - брак
 CLIP_LUFS = -20.0         # целевая громкость каждого куска (K-взвешенная)
 PEAK_CEILING = 0.89       # потолок пика (около -1 dBFS)
 SPLICE_CROSSFADE_S = 0.004  # микро-кроссфейд на стыке внутри слова (без паузы)
-DUR_MIN_PER_LETTER = 0.040
-DUR_MAX_PER_LETTER = 0.250
+DUR_MIN_PER_LETTER = 0.035
+DUR_MAX_PER_LETTER = 0.300
 DUR_MIN_S = 0.10
 DUR_MAX_S = 3.0
+DUR_MIN_WORD_S = 0.70     # потолок длительности для коротких слов (1-2 буквы)
+
+# --- уточнение границ слова (Vosk даёт границы ±50-100 мс) ---
+BOUND_PAD_S = 0.17        # запас декодирования вокруг оценки Vosk
+BOUND_SEARCH_S = 0.085    # где ищем впадину энергии у границы (в обе стороны)
+BOUND_PAD_START_S = 0.025 # запас до впадины: не резать атаку слова
+BOUND_PAD_END_S = 0.035   # запас после впадины: не резать хвост слова
+BOUND_RISE_REL = 0.40     # подъём энергии > 40% уровня слова = началось соседнее слово
+BOUND_RISE_GUARD_S = 0.020  # не подходить к чужому слову ближе этого
+BOUND_MIN_OVERLAP = 0.40  # уточнённый отрезок должен заметно пересекаться с оценкой Vosk
 
 # --- чистый вокал (стемы) ---
 USE_STEMS = True
@@ -172,7 +182,7 @@ STEM_MAX_FAILS = 3        # столько ошибок подряд - откл�
 # --- кэш ---
 USE_CACHE = True
 CACHE_MAX_GB = 6.0
-PROCESS_VER = 4           # поднять при смене алгоритма обработки звука
+PROCESS_VER = 5           # поднять при смене алгоритма обработки звука
 
 # --- финал ---
 LOUDNORM = True
@@ -180,7 +190,8 @@ FINAL_LUFS = -16.0
 FINAL_TP = -1.5
 FINAL_LRA = 11.0
 FADE_OUT = True
-FADE_OUT_S = 1.4          # затухание в конце ролика
+TRAIL_SILENCE_S = 0.55    # тишина в хвосте ролика: в ней и только в ней идёт затухание
+FADE_OUT_S = 0.45         # длительность затухания (<= TRAIL_SILENCE_S, речь не гасится)
 FADE_VIDEO_OUT = False    # плавно гасить и картинку в конце
 
 # --- автодослушивание ---
@@ -579,6 +590,61 @@ def trim_bounds(x, sr=SR):
     return max(0, first - pad), min(L, last + pad)
 
 
+def refine_bounds(x, sr=SR, a_rel=None, b_rel=None, fixed_end=False):
+    """Уточнить границы слова по огибающей: ищем впадину энергии около оценки Vosk.
+    x - окно с запасом; a_rel, b_rel - оценка слова внутри x (секунды).
+    Возвращает (i0, i1) в сэмплах. Края не режутся по громкости, только по минимуму
+    между словами, поэтому окончания и тихие согласные сохраняются."""
+    L = len(x)
+    if L < int(sr * 0.08) or a_rel is None or b_rel is None:
+        return trim_bounds(x, sr)
+    a_rel = min(max(0.0, float(a_rel)), L / float(sr))
+    b_rel = min(max(a_rel, float(b_rel)), L / float(sr))
+    win = max(1, int(sr * 0.010))
+    hop = max(1, int(sr * 0.004))
+    env = rms_envelope(x, sr, 0.010, 0.004)
+    if len(env) == 0:
+        return 0, L
+    centers = (np.arange(len(env)) * hop + win // 2) / float(sr)
+    half = win / (2.0 * sr)
+    S = BOUND_SEARCH_S
+    inside = env[(centers >= a_rel) & (centers <= b_rel)]
+    ref = float(np.percentile(inside, 60)) if len(inside) else float(np.median(env))
+    rise_thr = max(SOLO_FLOOR, BOUND_RISE_REL * ref)
+    # начало: впадина перед словом (минимум энергии около оценки Vosk)
+    sel = np.where((centers >= a_rel - S) & (centers <= a_rel + S))[0]
+    if len(sel):
+        k = int(sel[int(np.argmin(env[sel]))])
+        start_t = float(centers[k]) - half - BOUND_PAD_START_S
+        # не залезать в предыдущее слово: ближайший подъём энергии левее впадины
+        j = k - 1
+        while j >= 0 and env[j] <= rise_thr:
+            j -= 1
+        if j >= 0:
+            start_t = max(start_t, float(centers[j]) + half + BOUND_RISE_GUARD_S)
+    else:
+        start_t = a_rel
+    # конец: впадина после слова; при фиксированном конце (срез) - ровно b_rel
+    if fixed_end:
+        end_t = b_rel
+    else:
+        sel = np.where((centers >= b_rel - S) & (centers <= b_rel + S))[0]
+        if len(sel):
+            k = int(sel[int(np.argmin(env[sel]))])
+            end_t = float(centers[k]) + half + BOUND_PAD_END_S
+            # не залезать в следующее слово: ближайший подъём энергии правее впадины
+            j = k + 1
+            while j < len(env) and env[j] <= rise_thr:
+                j += 1
+            if j < len(env):
+                end_t = min(end_t, float(centers[j]) - BOUND_RISE_GUARD_S)
+        else:
+            end_t = b_rel
+    i0 = max(0, min(L, int(round(start_t * sr))))
+    i1 = max(i0, min(L, int(round(end_t * sr))))
+    return i0, i1
+
+
 # K-взвешивание BS.1770 (коэффициенты для 48 кГц)
 _KS_B = (1.53512485958697, -2.69169618940638, 1.19839281085285)
 _KS_A = (1.0, -1.69065929318241, 0.73248077421585)
@@ -955,19 +1021,21 @@ def get_stem_window(f, a, b):
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def raw_piece(f, a, b):
-    """Сырое аудио слова [a,b]: из вокального стема (если доступен), иначе из оригинала.
-    Возвращает (x, from_stem)."""
+def decode_ext(f, a, b):
+    """Аудио отрезка [a,b] из вокального стема (если доступен) или оригинала.
+    Возвращает (x float32, t0 - фактическое начало отрезка в секундах исходника)."""
+    if b <= a:
+        return np.zeros(0, np.float32), a
     st = get_stem_window(f, a, b)
     if st is not None:
         x, w0, sr = st
         i = max(0, min(len(x), int(round((a - w0) * sr))))
         j = max(i, min(len(x), int(round((b - w0) * sr))))
-        return x[i:j].copy(), True
+        return x[i:j].copy(), a
     src = resolve_video(f, quiet=True)
     if src is None:
-        return np.zeros(0, np.float32), False
-    return decode_window(src, a, b), False
+        return np.zeros(0, np.float32), a
+    return decode_window(src, a, b), a
 
 
 # ---------------------- обработка и проверка кандидата --------------------
@@ -984,7 +1052,9 @@ def _proc_params():
         "trim": [TRIM_WIN_S, TRIM_MARGIN, TRIM_REL], "minc": MIN_CLIP_S,
         "keep": MIN_KEEP_RATIO, "side": MAX_SIDE_TRIM, "cut": SLICE_MAX_CUT_TRIM,
         "pmin": SPLICE_PIECE_MIN_S, "gain": MAX_GAIN_DB,
-        "dur": [DUR_MIN_PER_LETTER, DUR_MAX_PER_LETTER, DUR_MIN_S, DUR_MAX_S],
+        "dur": [DUR_MIN_PER_LETTER, DUR_MAX_PER_LETTER, DUR_MIN_S, DUR_MAX_S, DUR_MIN_WORD_S],
+        "bound": [BOUND_PAD_S, BOUND_SEARCH_S, BOUND_PAD_START_S, BOUND_PAD_END_S,
+                  BOUND_RISE_REL, BOUND_RISE_GUARD_S, BOUND_MIN_OVERLAP],
         "stem": stem_part,
     }
 
@@ -1002,31 +1072,60 @@ def _compute_candidate(segs, n_letters, slice_side):
     pieces = []
     is_splice = len(segs) > 1
     for idx, (f, a, b) in enumerate(segs):
-        raw_dur = float(b) - float(a)
+        a, b = float(a), float(b)
+        raw_dur = b - a
         if raw_dur <= 0.01:
             return None, "кусок: нулевая длительность"
-        raw, _from_stem = raw_piece(f, a, b)
-        if len(raw) == 0:
-            return None, "кусок: нет звука (файл не найден или стем пуст)"
-        i0, i1 = trim_bounds(raw)
-        kept_n = i1 - i0
-        kept = kept_n / float(SR)
-        tf = i0 / float(SR)
-        tb = (len(raw) - i1) / float(SR)
-        min_len = SPLICE_PIECE_MIN_S if is_splice else MIN_CLIP_S
-        if kept <= 0 or kept < min_len:
-            return None, f"кусок: после обрезки {kept:.2f}с < {min_len:.2f}с"
-        if kept < MIN_KEEP_RATIO * raw_dur:
-            return None, f"кусок: осталось {kept / raw_dur:.0%} от слова (<{MIN_KEEP_RATIO:.0%})"
-        lim_f = MAX_SIDE_TRIM * raw_dur
-        lim_b = MAX_SIDE_TRIM * raw_dur
-        if slice_side == "end" and idx == len(segs) - 1:
-            lim_b = SLICE_MAX_CUT_TRIM * raw_dur
-        if tf > lim_f:
-            return None, f"кусок: срезано спереди {tf:.2f}с из {raw_dur:.2f}с"
-        if tb > lim_b:
-            return None, f"кусок: срезано сзади {tb:.2f}с из {raw_dur:.2f}с"
-        x = raw[i0:i1]
+        is_slice = (slice_side == "end" and idx == len(segs) - 1)
+        if is_splice or is_slice:
+            # нарезки и склейки: берём ровно указанный отрезок, только подчищаем тишину
+            raw, t0 = decode_ext(f, a, b)
+            if len(raw) == 0:
+                return None, "кусок: нет звука (файл не найден или стем пуст)"
+            if is_slice:
+                i0, i1 = refine_bounds(raw, SR, a - t0, b - t0, fixed_end=True)
+            else:
+                i0, i1 = trim_bounds(raw)
+            kept = (i1 - i0) / float(SR)
+            tf = i0 / float(SR)
+            tb = (len(raw) - i1) / float(SR)
+            min_len = SPLICE_PIECE_MIN_S if is_splice else MIN_CLIP_S
+            if kept <= 0 or kept < min_len:
+                return None, f"кусок: после обрезки {kept:.2f}с < {min_len:.2f}с"
+            if kept < MIN_KEEP_RATIO * raw_dur:
+                return None, f"кусок: осталось {kept / raw_dur:.0%} от слова (<{MIN_KEEP_RATIO:.0%})"
+            lim_f = MAX_SIDE_TRIM * raw_dur
+            lim_b = MAX_SIDE_TRIM * raw_dur
+            if is_slice:
+                lim_b = SLICE_MAX_CUT_TRIM * raw_dur
+            if tf > lim_f:
+                return None, f"кусок: срезано спереди {tf:.2f}с из {raw_dur:.2f}с"
+            if tb > lim_b:
+                return None, f"кусок: срезано сзади {tb:.2f}с из {raw_dur:.2f}с"
+            x = raw[i0:i1]
+        else:
+            # слово или фраза: декодируем с запасом и ищем реальные границы речи,
+            # не доверяя границам Vosk буквально (они плавают на ±50-100 мс)
+            w0 = max(0.0, a - BOUND_PAD_S)
+            w1 = b + BOUND_PAD_S
+            raw, t0 = decode_ext(f, w0, w1)
+            if len(raw) == 0:
+                return None, "кусок: нет звука (файл не найден или стем пуст)"
+            i0, i1 = refine_bounds(raw, SR, a - t0, b - t0, fixed_end=False)
+            kept = (i1 - i0) / float(SR)
+            if kept <= 0 or kept < MIN_CLIP_S:
+                return None, f"кусок: после уточнения границ {kept:.2f}с < {MIN_CLIP_S:.2f}с"
+            sa = t0 + i0 / float(SR)
+            sb = t0 + i1 / float(SR)
+            ov = min(b, sb) - max(a, sa)
+            if ov < BOUND_MIN_OVERLAP * min(raw_dur, kept):
+                return None, (f"кусок: границы разошлись с оценкой Vosk "
+                              f"({sa:.2f}-{sb:.2f} vs {a:.2f}-{b:.2f})")
+            if kept < MIN_KEEP_RATIO * raw_dur:
+                return None, f"кусок: осталось {kept / raw_dur:.0%} от слова (<{MIN_KEEP_RATIO:.0%})"
+            if kept > raw_dur * 2.6 + 0.35:
+                return None, f"кусок: захватил соседние слова ({kept:.2f}с при оценке {raw_dur:.2f}с)"
+            x = raw[i0:i1]
         y, gain_db = normalize_clip(x)
         if y is None:
             return None, "кусок: тишина"
@@ -1040,7 +1139,7 @@ def _compute_candidate(segs, n_letters, slice_side):
         return None, f"итог: {total:.2f}с < {MIN_CLIP_S:.2f}с"
     if n_letters:
         lo = max(DUR_MIN_S, DUR_MIN_PER_LETTER * n_letters)
-        hi = min(DUR_MAX_S, DUR_MAX_PER_LETTER * n_letters)
+        hi = min(DUR_MAX_S, max(DUR_MIN_WORD_S, DUR_MAX_PER_LETTER * n_letters))
         if not (lo <= total <= hi):
             return None, (f"длительность {total:.2f}с не похожа на слово из {n_letters} букв "
                           f"({lo:.2f}-{hi:.2f}с)")
@@ -1709,7 +1808,8 @@ def make_timeline(items):
     for idx, it in enumerate(items):
         gap = PHRASE_GAP_S if len(it.text.split()) > 1 else WORD_GAP_S
         if idx == n - 1:
-            gap = 0.0
+            # хвост тишины: в нём делается затухание, речь не гасится
+            gap = TRAIL_SILENCE_S if FADE_OUT else 0.0
         need = len(it.audio) + int(round(gap * SR))
         frames = max(1, int(math.ceil(need / float(spf))))
         pad = frames * spf - len(it.audio)
@@ -1803,7 +1903,9 @@ def master_audio(in_wav, out_wav, duration):
     """Финальная нормализация громкости (two-pass loudnorm) + затухание в конце."""
     fade = ""
     if FADE_OUT and duration > 0.05:
-        d = min(FADE_OUT_S, duration * 0.5)
+        # затухание только в добавленном хвосте тишины (не более TRAIL_SILENCE_S),
+        # чтобы последние слова всегда звучали на полной громкости
+        d = min(FADE_OUT_S, TRAIL_SILENCE_S, duration * 0.5)
         st = max(0.0, duration - d)
         fade = f",afade=t=out:st={st:.4f}:d={d:.4f}:curve=hsin"
     af = "anull"
