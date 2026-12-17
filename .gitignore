@@ -1,0 +1,23 @@
+# база и результат — не в git (база живёт на сервере, ролики большие)
+voice.db
+voice.db-wal
+voice.db-shm
+out/
+cache/
+logs/
+
+# модель Vosk и видео
+vosk-model*/
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.m4v
+*.ts
+*.wav
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
