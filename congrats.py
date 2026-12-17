@@ -129,6 +129,13 @@ EXACT_ROWS = 30
 SOLO_SCAN = 10           # сколько вхождений слова оценивать по тишине
 CAND_LIMIT = 12          # кандидатов на слово
 OVERLAP_FRAC = 0.35      # повтор, если пересечение > этой доли короткого куска
+BEST_TRY = 3             # сколько прошедших проверку вхождений слова сравнить по качеству
+
+# --- выбор лучшего вхождения по разборчивости (а не первого попавшегося) ---
+QUALITY_W = 0.55         # вес доли энергии в речевой полосе 250-4000 Гц
+QUALITY_KIND_W = 0.30    # вес "полноты" куска: слово/стем > срез > склейка
+QUALITY_SOLO_W = 0.15    # вес пауз до/после (слово не на фоне соседних)
+KIND_QUALITY = {"word": 1.0, "stem": 0.90, "slice": 0.75, "splice": 0.50, "phrase": 1.0}
 
 # --- "солирующие" слова (тишина до и после) ---
 USE_SOLO = True
@@ -141,8 +148,8 @@ SOLO_FLOOR = 0.006
 SOLO_BONUS = 0.35
 
 # --- звук ---
-WORD_GAP_S = 0.08
-PHRASE_GAP_S = 0.16
+WORD_GAP_S = 0.20        # пауза между отдельными словами (чтобы не сливались)
+PHRASE_GAP_S = 0.28      # пауза между фразами
 FADE_S = 0.006            # фейд на внешних границах куска
 TRIM_WIN_S = 0.02
 TRIM_MARGIN = 0.010
@@ -178,6 +185,11 @@ STEM_PAD_S = 1.0
 STEM_WINDOW_MIN_S = 4.0   # окно вокруг слова не короче 4 с (качество разделения)
 STEM_VER = 1
 STEM_MAX_FAILS = 3        # столько ошибок подряд - отключаем стемы до конца запуска
+# Внешний python с audio-separator + onnxruntime (если в текущем их нет).
+# Пусто = искать .venv-stems рядом со скриптом; можно указать полный путь к python.exe.
+STEM_PYTHON = ""
+STEM_MODEL_DIR = CACHE / "stem_models"   # сюда audio-separator кладёт/берёт модель
+STEM_SEP_TIMEOUT_S = 900  # таймаут одного разделения вокала, с
 
 # --- кэш ---
 USE_CACHE = True
@@ -853,16 +865,100 @@ def solo_q(pre, post, mode="both"):
     return max(0.0, min(1.0, float(v) / SOLO_GOOD_S))
 
 
+def clip_quality(y, sr=SR):
+    """Разборчивость куска [0..1]: доля энергии в речевой полосе 250-4000 Гц.
+    Музыка/гул в основном ниже 250 Гц и выше 4 кГц - чем больше доля речи, тем чище слово."""
+    x = np.asarray(y, dtype=np.float64)
+    n = len(x)
+    if n < 256:
+        return 0.0
+    if n > (1 << 18):
+        # длинный кусок: берём центральную часть (там само слово, а не края)
+        n = 1 << 18
+        st = (len(x) - n) // 2
+        x = x[st:st + n]
+    w = np.hanning(len(x))
+    sp = np.abs(np.fft.rfft(x * w)) ** 2
+    f = np.fft.rfftfreq(len(x), 1.0 / float(sr))
+    tot = float(sp[f >= 80.0].sum())
+    if tot <= 1e-12:
+        return 0.0
+    band = float(sp[(f >= 250.0) & (f <= 4000.0)].sum())
+    return max(0.0, min(1.0, band / tot))
+
+
+def kind_bonus(kind):
+    for k, v in KIND_QUALITY.items():
+        if kind == k or str(kind).startswith(k + "(") or str(kind).startswith(k + " "):
+            return v
+    return 0.5
+
+
+def cand_clip_score(audio, c):
+    """Итоговая оценка вхождения для выбора лучшего: чистота + полнота куска + паузы."""
+    q = clip_quality(audio)
+    return (QUALITY_W * q + QUALITY_KIND_W * kind_bonus(c.kind)
+            + QUALITY_SOLO_W * max(0.0, min(1.0, float(getattr(c, "solo", 0.0) or 0.0))))
+
+
 # ---------------------- стемы (чистый вокал) ------------------------------
-_STEM_STATE = {"checked": False, "backend": None, "why": "", "obj": None}
+_STEM_STATE = {"checked": False, "backend": None, "why": "", "obj": None, "py": None}
 _STEM_FAILS = 0
 _STEM_DISABLED = False
 _STEM_MEM = {}
 STEM_CACHE_VER = 1
 
+# helper для внешнего python: разделяет входной wav и кладёт стемы в outdir
+_STEM_HELPER = (
+    "import os, sys\n"
+    "outdir, inp, model_dir, model, threads = sys.argv[1:6]\n"
+    "os.environ['CUDA_VISIBLE_DEVICES'] = ''\n"
+    "try:\n"
+    "    import torch\n"
+    "    torch.set_num_threads(int(threads))\n"
+    "except Exception:\n"
+    "    pass\n"
+    "from audio_separator.separator import Separator\n"
+    "os.makedirs(model_dir, exist_ok=True)\n"
+    "os.makedirs(outdir, exist_ok=True)\n"
+    "sep = Separator(output_dir=outdir, output_format='WAV', model_file_dir=model_dir)\n"
+    "sep.load_model(model_filename=model)\n"
+    "sep.separate(inp)\n"
+)
+_STEM_PROBE = "import audio_separator.separator, onnxruntime"
+
+
+def _stem_python_candidates():
+    cands = []
+    if STEM_PYTHON:
+        cands.append(Path(STEM_PYTHON))
+    cands += [ROOT / ".venv-stems" / "Scripts" / "python.exe",
+              ROOT / ".venv-stems" / "bin" / "python"]
+    out, seen = [], set()
+    for p in cands:
+        k = str(p).lower()
+        if k not in seen and p.exists():
+            seen.add(k)
+            out.append(p)
+    return out
+
+
+def _python_has_audio_separator(py):
+    """Быстрая проверка: в этом интерпретаторе импортируются audio_separator и onnxruntime."""
+    try:
+        cp = sh([str(py), "-c", _STEM_PROBE], timeout=120)
+    except Exception as e:  # noqa: BLE001
+        LOG.debug(f"[i] проверка {py}: {e}")
+        return False
+    if cp.returncode == 0:
+        return True
+    LOG.debug(f"[i] {py} не подходит: {(cp.stderr or cp.stdout or '').strip()[-200:]}")
+    return False
+
 
 def stem_backend():
-    """Определить доступный бэкенд разделения вокала. Только CPU."""
+    """Определить доступный бэкенд разделения вокала. Только CPU.
+    Возвращает 'audio_separator' (в текущем python или во внешнем .venv-stems) или 'demucs'."""
     if _STEM_STATE["checked"]:
         return _STEM_STATE["backend"]
     _STEM_STATE["checked"] = True
@@ -873,19 +969,31 @@ def stem_backend():
     if want in ("auto", "audio_separator"):
         try:
             import audio_separator  # noqa: F401
+            import onnxruntime  # noqa: F401
             _STEM_STATE["backend"] = "audio_separator"
+            LOG.info(f"[i] стемы: audio_separator в текущем python "
+                     f"(onnxruntime {getattr(onnxruntime, '__version__', '?')})")
             return "audio_separator"
         except Exception as e:  # noqa: BLE001
             _STEM_STATE["why"] = f"audio_separator: {e}"
+        for py in _stem_python_candidates():
+            if _python_has_audio_separator(py):
+                _STEM_STATE["backend"] = "audio_separator"
+                _STEM_STATE["py"] = str(py)
+                LOG.info(f"[i] стемы: audio_separator через внешний python {py}")
+                return "audio_separator"
+            _STEM_STATE["why"] += f"; {py}: нет audio_separator/onnxruntime"
     if want in ("auto", "demucs"):
         try:
             import demucs  # noqa: F401
             _STEM_STATE["backend"] = "demucs"
+            LOG.info("[i] стемы: demucs")
             return "demucs"
         except Exception as e:  # noqa: BLE001
             _STEM_STATE["why"] = (_STEM_STATE["why"] + f"; demucs: {e}").strip("; ")
     LOG.warning(f"[!] разделение вокала недоступно ({_STEM_STATE['why']}) - работаю по оригиналу. "
-                f"Поставь: pip install audio-separator onnxruntime (или pip install demucs)")
+                f"Поставь в .venv-stems: pip install audio-separator onnxruntime "
+                f"(или pip install demucs)")
     return None
 
 
@@ -905,9 +1013,26 @@ def _make_separator(outdir):
         torch.set_num_threads(STEM_THREADS)
     except Exception:  # noqa: BLE001
         pass
-    sep = Separator(output_dir=str(outdir), output_format="WAV", model_filename=STEM_MODEL)
-    sep.load_model()
+    STEM_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        # audio-separator >= 0.4x: модель задаётся в load_model()
+        sep = Separator(output_dir=str(outdir), output_format="WAV",
+                        model_file_dir=str(STEM_MODEL_DIR))
+        sep.load_model(model_filename=STEM_MODEL)
+    except TypeError:
+        # старый API: модель в конструкторе
+        sep = Separator(output_dir=str(outdir), output_format="WAV",
+                        model_file_dir=str(STEM_MODEL_DIR), model_filename=STEM_MODEL)
+        sep.load_model()
     return sep
+
+
+def _find_vocal_file(cands):
+    for p in cands:
+        nm = p.name.lower()
+        if p.exists() and "vocal" in nm and "instrument" not in nm and "no_vocal" not in nm:
+            return p
+    return None
 
 
 def separate_file(inp, outdir):
@@ -916,6 +1041,28 @@ def separate_file(inp, outdir):
     if backend is None:
         raise RuntimeError("бэкенд разделения недоступен")
     if backend == "audio_separator":
+        py = _STEM_STATE.get("py")
+        if py:
+            # внешний python (например .venv-stems с python 3.12): один вызов на окно
+            env = os.environ.copy()
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            env["PYTHONIOENCODING"] = "utf-8"
+            cmd = [py, "-c", _STEM_HELPER, str(outdir), str(inp),
+                   str(STEM_MODEL_DIR), STEM_MODEL, str(STEM_THREADS)]
+            try:
+                cp = sh(cmd, timeout=STEM_SEP_TIMEOUT_S, env=env)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f"audio_separator: таймаут {STEM_SEP_TIMEOUT_S}с")
+            if cp.returncode != 0:
+                tail = ((cp.stderr or "") + "\n" + (cp.stdout or "")).strip()[-500:]
+                raise RuntimeError(f"audio_separator rc={cp.returncode}: {tail}")
+            cands = list(Path(outdir).glob("*.wav"))
+            p = _find_vocal_file(cands)
+            if p is not None:
+                return p
+            raise RuntimeError(f"audio_separator не вернул вокал (файлы: {[x.name for x in cands]})")
+        # тот же интерпретатор: модель держим загруженной между окнами
+        STEM_MODEL_DIR.mkdir(parents=True, exist_ok=True)
         sep = _STEM_STATE.get("obj")
         if sep is None:
             sep = _make_separator(outdir)
@@ -934,11 +1081,10 @@ def separate_file(inp, outdir):
                 p = Path(outdir) / p
             cands.append(p)
         cands += list(Path(outdir).glob("*.wav"))
-        for p in cands:
-            nm = p.name.lower()
-            if p.exists() and "vocal" in nm and "instrument" not in nm and "no_vocal" not in nm:
-                return p
-        raise RuntimeError(f"audio_separator не вернул вокал (файлы: {[p.name for p in cands]})")
+        p = _find_vocal_file(cands)
+        if p is not None:
+            return p
+        raise RuntimeError(f"audio_separator не вернул вокал (файлы: {[x.name for x in cands]})")
     # demucs
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = ""
@@ -1256,6 +1402,7 @@ class Cand:
     n_letters: object = None
     slice_side: object = None
     pieces_note: str = ""
+    solo: float = 0.0
 
 
 @dataclass
@@ -1376,7 +1523,7 @@ def exact_candidates(con, w, state):
             q = 0.0
             note = f"conf={conf:.2f}"
         sc = float(conf) + SOLO_BONUS * q - _occurrence_penalty(state, f)
-        out.append(Cand(w, "word", [(f, a, b)], sc, note, n_letters=len(w)))
+        out.append(Cand(w, "word", [(f, a, b)], sc, note, n_letters=len(w), solo=q))
     out.sort(key=lambda c: (-c.score, c.segs[0][0], c.segs[0][1]))
     return out[:CAND_LIMIT]
 
@@ -1413,7 +1560,7 @@ def stem_candidates(con, w, state):
             q = 0.0
             note = f"conf={conf:.2f} ({ww})"
         sc = 0.90 * conf + SOLO_BONUS * 0.8 * q - 0.15 - 0.02 * left - _occurrence_penalty(state, f)
-        out.append(Cand(w, f"stem({ww})", [(f, a, b)], sc, note, n_letters=len(w)))
+        out.append(Cand(w, f"stem({ww})", [(f, a, b)], sc, note, n_letters=len(w), solo=q))
     out.sort(key=lambda c: (-c.score, c.segs[0][0], c.segs[0][1]))
     return out[:max(4, CAND_LIMIT - 6)]
 
@@ -1451,7 +1598,7 @@ def slice_candidates(con, w, state):
         q = solo_q(pre, 0.0, "pre")
         sc = 0.90 * conf + SOLO_BONUS * 0.7 * q - 0.25 * frac - _occurrence_penalty(state, f)
         out.append(Cand(w, f"slice({ww})", [(f, a, pb)], sc, note,
-                        n_letters=len(w), slice_side="end"))
+                        n_letters=len(w), slice_side="end", solo=q))
     out.sort(key=lambda c: (-c.score, c.segs[0][0], c.segs[0][1]))
     return out[:max(5, CAND_LIMIT - 5)]
 
@@ -1674,7 +1821,8 @@ def phrase_candidates(con, words, state):
                 pre, post = 0.0, 0.0
             sc = cmin + SOLO_BONUS * solo_q(pre, post) - _occurrence_penalty(state, f)
             out.append(Cand(" ".join(words), "phrase", [(f, sa, sb)], sc,
-                            f"conf={cmin:.2f} solo={pre:.2f}/{post:.2f}", n_letters=None))
+                            f"conf={cmin:.2f} solo={pre:.2f}/{post:.2f}", n_letters=None,
+                            solo=solo_q(pre, post)))
     out.sort(key=lambda c: (-c.score, c.segs[0][0], c.segs[0][1]))
     return out[:CAND_LIMIT]
 
@@ -1727,26 +1875,45 @@ def plan_text(con, toks, state, dry=False, stats=None):
         if hit:
             continue
         w = toks[i]
-        ok = False
-        for c in single_candidates(con, w, state, dry=dry):
-            audio = None
-            if not dry:
-                audio, reason, cached = process_candidate(
-                    c.segs, n_letters=c.n_letters, slice_side=c.slice_side)
-                if audio is None or len(audio) < int(SR * MIN_CLIP_S * 0.8):
-                    reason = reason or "итог: слишком короткий звук"
-                    stats.rejected[reason.split(":")[0]] += 1
-                    LOG.debug(f"  [~] '{w}' [{c.kind}] отклонён: {reason}")
-                    continue
-                stats.cached += int(cached)
-                stats.computed += int(not cached)
-                stats.total += 1
-            state.commit(c.segs)
-            state.plan.append(Item(c.text, c.kind, c.segs, c.score, c.note,
-                                   pieces_note=c.pieces_note, audio=audio))
-            ok = True
-            break
-        if not ok:
+        w_cands = single_candidates(con, w, state, dry=dry)
+        if dry:
+            for c in w_cands:
+                state.commit(c.segs)
+                state.plan.append(Item(c.text, c.kind, c.segs, c.score, c.note,
+                                       pieces_note=c.pieces_note, audio=None))
+                break
+            else:
+                state.skipped.append(w)
+            i += 1
+            continue
+        # обрабатываем и проверяем несколько вхождений и выбираем самое чистое:
+        # Vosk всем ставит conf=1.0, поэтому первый попавшийся кандидат - лотерея
+        valid = []
+        for c in w_cands:
+            audio, reason, cached = process_candidate(
+                c.segs, n_letters=c.n_letters, slice_side=c.slice_side)
+            if audio is None or len(audio) < int(SR * MIN_CLIP_S * 0.8):
+                reason = reason or "итог: слишком короткий звук"
+                stats.rejected[reason.split(":")[0]] += 1
+                LOG.debug(f"  [~] '{w}' [{c.kind}] отклонён: {reason}")
+                continue
+            stats.cached += int(cached)
+            stats.computed += int(not cached)
+            stats.total += 1
+            valid.append((c, audio))
+            if len(valid) >= max(1, BEST_TRY):
+                break
+        if valid:
+            best_c, best_audio = max(valid, key=lambda ca: cand_clip_score(ca[1], ca[0]))
+            if len(valid) > 1:
+                LOG.debug(f"  [i] '{w}': выбрано {best_c.kind} {best_c.segs[0][0]} "
+                          f"[{best_c.segs[0][1]:.2f}-{best_c.segs[0][2]:.2f}] "
+                          f"из {len(valid)} валидных (q={cand_clip_score(best_audio, best_c):.2f})")
+            state.commit(best_c.segs)
+            state.plan.append(Item(best_c.text, best_c.kind, best_c.segs, best_c.score,
+                                   best_c.note, pieces_note=best_c.pieces_note,
+                                   audio=best_audio))
+        else:
             state.skipped.append(w)
         i += 1
     return state.plan
