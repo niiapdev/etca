@@ -21,9 +21,12 @@ congrats.py - видеопоздравление из реальных репл�
   * запрет повторного использования одного и того же звука (пересечение
     интервалов, а не равенство округлённых границ).
 
-База: таблицы words/done не меняются. Добавляются только seg_meta и meta
-(CREATE TABLE IF NOT EXISTS), старые записи валидны. Пути к видео пишутся
-относительно VIDEO_ROOT; старые абсолютные пути резолвятся автоматически.
+База: по умолчанию берётся `E:\\vrode_automat_yzhe\\bot2\\local_out2\\voice.db`
+(рядом с видео), переопределяется --db/ANIME_DB. Таблицы words/done не
+меняются, скрипт только дописывает новые слова; DROP/DELETE нет. Добавляются
+только seg_meta и meta (CREATE TABLE IF NOT EXISTS), старые записи валидны.
+Пути к видео пишутся относительно VIDEO_ROOT; старые абсолютные пути
+резолвятся автоматически.
 
 Примеры:
   python congrats.py "привет как дела"
@@ -71,7 +74,12 @@ VIDEO_ROOT = Path(os.environ.get("ANIME_VIDEO_ROOT", str(_DEFAULT_VIDEO_ROOT)))
 if not VIDEO_ROOT.exists():
     VIDEO_ROOT = ROOT
 
-DB = ROOT / "voice.db"            # база слов (существующая, не ломаем)
+# База слов. По умолчанию - рядом с видео (там её ведёт бот), а не в папке
+# скрипта: копировать/перезаписывать её не нужно. Переопределяется флагом
+# --db ПУТЬ или переменной ANIME_DB. База только дополняется новыми словами;
+# DROP/DELETE скрипт не делает.
+DB = Path(os.environ.get("ANIME_DB", str(_DEFAULT_VIDEO_ROOT / "voice.db")))
+DB_ALLOW_CREATE = False   # --create-db: разрешить создать новую пустую базу
 OUT = ROOT / "out"                # сюда кладём готовые ролики (не источник!)
 CACHE = ROOT / "cache"            # кэш обработанного звука и стемов
 LOGS = ROOT / "logs"
@@ -384,8 +392,23 @@ def video_duration(src):
 
 
 # ============================== БАЗА =====================================
+_DB_LOGGED = False
+
+
 def db():
-    con = sqlite3.connect(DB, timeout=30)
+    """Открыть существующую базу (только дозапись слов, без удаления).
+    Новую пустую базу создаём только по явному --create-db."""
+    global _DB_LOGGED
+    path = Path(DB)
+    if not path.exists() and not DB_ALLOW_CREATE:
+        raise SystemExit(
+            f"[!] база не найдена: {path}\n"
+            f"    Укажи путь: --db ПУТЬ (или переменная ANIME_DB).\n"
+            f"    Создать новую пустую: --db ПУТЬ --create-db")
+    if not path.parent.exists():
+        raise SystemExit(f"[!] папки для базы нет: {path.parent}\n"
+                         f"    Проверь путь в --db / ANIME_DB.")
+    con = sqlite3.connect(path, timeout=30)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("CREATE TABLE IF NOT EXISTS words(w TEXT, file TEXT, a REAL, b REAL, conf REAL)")
     con.execute("CREATE INDEX IF NOT EXISTS ix ON words(w)")
@@ -402,6 +425,11 @@ def db():
         raise SystemExit(f"[!] voice.db: неожиданная схема words: {cols}. Ожидались w,file,a,b,conf")
     con.execute("INSERT OR IGNORE INTO meta(k, v) VALUES ('schema', '4')")
     con.commit()
+    if not _DB_LOGGED:
+        nw = con.execute("SELECT COUNT(*) FROM words").fetchone()[0]
+        nf = con.execute("SELECT COUNT(*) FROM done").fetchone()[0]
+        LOG.info(f"[i] база: {path} | слов {nw} | серий {nf} | режим: только дозапись")
+        _DB_LOGGED = True
     return con
 
 
@@ -2533,6 +2561,10 @@ def build_parser():
                    help="текст (можно несколько раз; альтернатива позиционному)")
     p.add_argument("--text-file", help="файл с текстом в UTF-8")
     p.add_argument("--videos", help="папка с сериями (переопределяет VIDEO_ROOT)")
+    p.add_argument("--db", metavar="ПУТЬ",
+                   help=f"файл базы слов (по умолчанию {DB})")
+    p.add_argument("--create-db", action="store_true",
+                   help="разрешить создать новую пустую базу, если файла нет")
     p.add_argument("--exclude", action="append", default=None, metavar="ПОДСТРОКА",
                    help="не считать источником пути, содержащие подстроку (можно несколько раз)")
     p.add_argument("--dry-run", action="store_true",
@@ -2563,11 +2595,14 @@ def parse_and_run(argv):
         cmd = argv.pop(0)
         if cmd == "index":
             ap = argparse.ArgumentParser(prog="congrats.py index",
-                                         description="Дослушать новые серии (Vosk) и записать слова в voice.db")
+                                         description="Дослушать новые серии (Vosk) и дописать слова в базу")
             ap.add_argument("count", nargs="?", type=int, default=None, help="сколько файлов (по умолчанию %d)" % MAX_FILES_PER_RUN)
             ap.add_argument("--all", action="store_true", help="дослушать все оставшиеся серии")
             ap.add_argument("--seed", type=int, default=None)
             ap.add_argument("--videos", help="папка с сериями")
+            ap.add_argument("--db", metavar="ПУТЬ", help=f"файл базы слов (по умолчанию {DB})")
+            ap.add_argument("--create-db", action="store_true",
+                            help="разрешить создать новую пустую базу, если файла нет")
             ap.add_argument("--exclude", action="append", default=None, metavar="ПОДСТРОКА",
                             help="не считать источником пути, содержащие подстроку (можно несколько раз)")
             ap.add_argument("-v", "--verbose", action="store_true")
@@ -2577,6 +2612,7 @@ def parse_and_run(argv):
         if cmd == "stats":
             ap = argparse.ArgumentParser(prog="congrats.py stats", description="Статистика базы и кэша")
             ap.add_argument("--videos", help="папка с сериями")
+            ap.add_argument("--db", metavar="ПУТЬ", help=f"файл базы слов (по умолчанию {DB})")
             ap.add_argument("--exclude", action="append", default=None, metavar="ПОДСТРОКА",
                             help="не считать источником пути, содержащие подстроку (можно несколько раз)")
             ap.add_argument("-v", "--verbose", action="store_true")
@@ -2599,10 +2635,15 @@ def parse_and_run(argv):
 
 
 def run_with_paths(args, fn):
-    global VIDEO_ROOT, EXCLUDE_PATTERNS
+    global VIDEO_ROOT, EXCLUDE_PATTERNS, DB, DB_ALLOW_CREATE
     v = getattr(args, "videos", None)
     if v:
         VIDEO_ROOT = Path(v).expanduser().resolve()
+    d = getattr(args, "db", None)
+    if d:
+        DB = Path(d).expanduser().resolve()
+    if getattr(args, "create_db", False):
+        DB_ALLOW_CREATE = True
     ex = getattr(args, "exclude", None)
     if ex:
         EXCLUDE_PATTERNS = tuple(EXCLUDE_PATTERNS) + tuple(p for p in ex if p)

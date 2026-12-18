@@ -10,8 +10,14 @@
 - Python 3.9+ и пакеты из `requirements.txt` (`numpy` обязателен; `vosk` —
   для дослушивания новых серий);
 - `ffmpeg` и `ffprobe` в `PATH`;
-- `voice.db` рядом со скриптом (существующая база; схема `words`/`done` не
-  меняется, добавляются только служебные таблицы `meta` и `seg_meta`);
+- `voice.db` — существующая база слов (по умолчанию берётся рядом с видео:
+  `E:\vrode_automat_yzhe\bot2\local_out2\voice.db`, переопределяется флагом
+  `--db ПУТЬ` или переменной `ANIME_DB`). Схема `words`/`done` не меняется,
+  добавляются только служебные таблицы `meta` и `seg_meta`. Скрипт **только
+  дописывает** новые слова: `DROP`/`DELETE` нет, существующая база не
+  перезаписывается и не удаляется. Если файла по пути нет — скрипт
+  остановится с подсказкой, а не создаст пустую базу (создать явно:
+  `--create-db`);
 - модель Vosk `vosk-model-small-ru-0.22` рядом со скриптом — только если
   нужно дослушивать новые серии (`index` и автодослушивание);
 - по желанию для чистого вокала без музыки: `audio-separator` + `onnxruntime`
@@ -41,7 +47,11 @@
   (по умолчанию `result`, `video_message`). Дополняется флагом
   `--exclude ПОДСТРОКА` (можно несколько раз). Например, чтобы не
   индексировать дубли-склейки: `--exclude merged_`.
-- `ROOT` — папка скрипта; там же `voice.db`, `out/`, `cache/`, `logs/`.
+- `DB` — путь к базе слов (по умолчанию
+  `E:\vrode_automat_yzhe\bot2\local_out2\voice.db`). Переопределяется флагом
+  `--db ПУТЬ`. База только дополняется; копировать её в папку скрипта не
+  нужно.
+- `ROOT` — папка скрипта; там же `out/`, `cache/`, `logs/`.
 - `out/`, `cache/`, `logs/` **никогда** не используются как источник видео,
   даже если лежат внутри `VIDEO_ROOT`.
 - Старые записи в `voice.db` с абсолютными путями других машин резолвятся
@@ -77,6 +87,13 @@ python congrats.py index --all --exclude merged_
 python congrats.py stats --exclude merged_
 python congrats.py cache --stats
 python congrats.py cache --clear
+
+# другая база слов (по умолчанию база берётся рядом с видео)
+python congrats.py stats --db "D:\другая_папка\voice.db"
+python congrats.py "привет" --db "D:\другая_папка\voice.db"
+
+# явно создать новую пустую базу (осторожно: только для новой папки)
+python congrats.py index 0 --db "D:\новая_папка\voice.db" --create-db
 ```
 
 Текст можно передать позиционно, через `-t "..."` (несколько раз) или
@@ -139,7 +156,7 @@ python congrats.py cache --clear
 
 Все константы — в шапке `congrats.py`, сгруппированы: ресурсы, индексация,
 матчинг, solo, звук, стемы, кэш, финал, автодослушивание, прослушивание.
-Ключевые: `VIDEO_ROOT`, `EXCLUDE_PATTERNS`, `MAX_FILES_PER_RUN`,
+Ключевые: `VIDEO_ROOT`, `DB`, `EXCLUDE_PATTERNS`, `MAX_FILES_PER_RUN`,
 `COVERAGE_TARGET`, `USE_STEMS`/`STEM_BACKEND`/`STEM_MODEL`/`STEM_PYTHON`,
 `SPLICE_VARIANTS`, `BEST_TRY`, `QUALITY_W`/`QUALITY_KIND_W`/`QUALITY_SOLO_W`,
 `WORD_GAP_S`/`PHRASE_GAP_S`, `TRAIL_SILENCE_S`, `FADE_OUT_S`,
