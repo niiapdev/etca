@@ -8,16 +8,25 @@ congrats.py - видеопоздравление из реальных репл�
     видео склеивается без перекодирования, звук собирается отдельно;
   * мягкое затухание звука в конце (косинус) + финальный two-pass loudnorm;
   * режим прослушивания: отдельная дорожка со звуком, паузами, бипами/номерами;
-  * чистый вокал без музыки: отделение лениво, по кускам, с вечным кэшем
-    (audio_separator или demucs, только CPU; нет зависимостей - работаем без);
-  * приоритет "солирующим" словам (тишина до и после);
-  * защита от брака: кандидаты перебираются по очереди, брак отклоняется;
+  * строгий режим по умолчанию: только связные фразы и целые точные слова из
+    базы; пропуск лучше подмены. Похожие словоформы/срезы/склейка - только
+    флагом --allow-approx (и проверяются распознаванием);
+  * чистый вокал без музыки обязателен: audio_separator + onnxruntime +
+    audioread (свои или во внешнем .venv-stems), иначе понятная ошибка;
+    отделение лениво, по выбранным кускам, с вечным кэшем; --no-stems -
+    явный отказ от стемов (звук с музыкой);
+  * приоритет связным фразам до MAX_PHRASE слов (естественные паузы внутри)
+    и "солирующим" словам (тишина до и после);
+  * контроль качества кусков: минимальная длительность слова, доля энергии
+    в речевой полосе, уточнение границ по вокалу; брак отклоняется;
+  * проверка плана и готового звука через Vosk ASR: несовпавшие фрагменты
+    перепланируются с другими вхождениями, при необходимости исключаются;
+    результат проверки пишется в asr.txt;
   * кэш обработанного звука (настройки меняются - просто новые ключи);
-  * громкость по восприятию (K-взвешенная, BS.1770) на каждый кусок;
+  * громкость по восприятию (K-взвешенная, BS.1770) + финальный loudnorm;
   * прогресс и лог в файл logs/run-*.log;
   * сухой прогон: план монтажа и покрытие текста без рендера;
   * автодослушивание новых случайных серий, если покрытие ниже цели;
-  * сборка слов из кусков через DP с перебором вариантов и оценкой стыков;
   * запрет повторного использования одного и того же звука (пересечение
     интервалов, а не равенство округлённых границ).
 
@@ -42,6 +51,7 @@ congrats.py - видеопоздравление из реальных репл�
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import json
 import logging
@@ -113,18 +123,20 @@ MAX_WORD_DUR = 2.5
 MAX_FILES_PER_RUN = 12   # бюджет автодослушивания за один запуск
 LISTEN_BATCH = 4         # сколько серий слушаем за один раунд до переплана
 
-# --- матчинг ---
+# --- матчинг (строгий режим: только реальные фразы и целые слова) ---
 USE_PHRASE = True
-MAX_PHRASE = 4
+MAX_PHRASE = 12          # максимум слов в одной связной фразе из базы
 PHRASE_MAX_GAP = 0.45    # макс. пауза между словами внутри фразы, с
-USE_STEM = True
+PHRASE_WINDOW_S = 25.0   # окно поиска продолжения фразы после первого слова, с
+PHRASE_SOLO_SCAN = 8     # сколько вхождений фразы оценивать по тишине
+USE_STEM = False         # похожие словоформы - только с --allow-approx
 STEM_MIN_LEN = 4
 STEM_WHOLE_MAX_DLEN = 1  # целиком по основе - если длины почти совпадают
-USE_SLICE = True
+USE_SLICE = False        # срезы - только с --allow-approx
 SLICE_MIN_DUR = 0.15     # минимальная оценка длительности среза, с
 SLICE_MAX_CUT_TRIM = 0.30  # макс. доля, которую можно срезать с "режущей" стороны
 SLICE_PAD_S = 0.02       # запас по краям оценки среза
-USE_SPLICE = True
+USE_SPLICE = False       # склейка из кусков - только с --allow-approx
 SPLICE_MIN_LEN = 2
 SPLICE_MIN_SUB_LEN = 2   # кусок-подстрока чужого слова (2 буквы - только начало/конец слова)
 SPLICE_MAX_PIECES = 5
@@ -137,7 +149,17 @@ EXACT_ROWS = 30
 SOLO_SCAN = 10           # сколько вхождений слова оценивать по тишине
 CAND_LIMIT = 12          # кандидатов на слово
 OVERLAP_FRAC = 0.35      # повтор, если пересечение > этой доли короткого куска
-BEST_TRY = 3             # сколько прошедших проверку вхождений слова сравнить по качеству
+BEST_TRY = 1             # в строгом режиме берём первое прошедшее проверку вхождение
+
+# --- строгий контроль качества кусков ---
+MIN_WORD_CLIP_S = 0.24   # слово короче - обрывок, пропускаем
+MIN_CLIP_QUALITY = 0.55  # мин. доля энергии в речевой полосе 250-4000 Гц (слово)
+MIN_PHRASE_QUALITY = 0.55  # то же для фразы
+
+# --- финальная проверка распознаванием ---
+ASR_VERIFY = True        # сверять итоговый звук с текстом через Vosk
+ASR_MIN_RATIO = 0.72     # минимальное сходство текста и распознанного (0..1)
+ASR_RETRIES = 2          # сколько раз перепланировать плохие места
 
 # --- выбор лучшего вхождения по разборчивости (а не первого попавшегося) ---
 QUALITY_W = 0.55         # вес доли энергии в речевой полосе 250-4000 Гц
@@ -156,8 +178,8 @@ SOLO_FLOOR = 0.006
 SOLO_BONUS = 0.35
 
 # --- звук ---
-WORD_GAP_S = 0.20        # пауза между отдельными словами (чтобы не сливались)
-PHRASE_GAP_S = 0.28      # пауза между фразами
+WORD_GAP_S = 0.28        # пауза между отдельными словами (чтобы не сливались)
+PHRASE_GAP_S = 0.45      # пауза между фразами
 FADE_S = 0.006            # фейд на внешних границах куска
 TRIM_WIN_S = 0.02
 TRIM_MARGIN = 0.010
@@ -192,8 +214,7 @@ DEMUCS_MODEL = "htdemucs"
 STEM_PAD_S = 1.0
 STEM_WINDOW_MIN_S = 4.0   # окно вокруг слова не короче 4 с (качество разделения)
 STEM_VER = 1
-STEM_MAX_FAILS = 3        # столько ошибок подряд - отключаем стемы до конца запуска
-# Внешний python с audio-separator + onnxruntime (если в текущем их нет).
+# Внешний python с audio-separator + onnxruntime + audioread (если в текущем их нет).
 # Пусто = искать .venv-stems рядом со скриптом; можно указать полный путь к python.exe.
 STEM_PYTHON = ""
 STEM_MODEL_DIR = CACHE / "stem_models"   # сюда audio-separator кладёт/берёт модель
@@ -202,7 +223,7 @@ STEM_SEP_TIMEOUT_S = 900  # таймаут одного разделения в�
 # --- кэш ---
 USE_CACHE = True
 CACHE_MAX_GB = 6.0
-PROCESS_VER = 5           # поднять при смене алгоритма обработки звука
+PROCESS_VER = 6           # поднять при смене алгоритма обработки звука
 
 # --- финал ---
 LOUDNORM = True
@@ -931,8 +952,8 @@ def cand_clip_score(audio, c):
 
 # ---------------------- стемы (чистый вокал) ------------------------------
 _STEM_STATE = {"checked": False, "backend": None, "why": "", "obj": None, "py": None}
-_STEM_FAILS = 0
-_STEM_DISABLED = False
+_STEM_FAILS = 0            # только статистика; стемы не отключаются "до конца запуска"
+_STEM_FAILED = set()       # окна, где отделение уже не удалось (не повторяем в этом запуске)
 _STEM_MEM = {}
 STEM_CACHE_VER = 1
 
@@ -953,7 +974,7 @@ _STEM_HELPER = (
     "sep.load_model(model_filename=model)\n"
     "sep.separate(inp)\n"
 )
-_STEM_PROBE = "import audio_separator.separator, onnxruntime"
+_STEM_PROBE = "import audio_separator.separator, onnxruntime, audioread"
 
 
 def _stem_python_candidates():
@@ -990,7 +1011,7 @@ def stem_backend():
     if _STEM_STATE["checked"]:
         return _STEM_STATE["backend"]
     _STEM_STATE["checked"] = True
-    if not USE_STEMS or _STEM_DISABLED:
+    if not USE_STEMS:
         _STEM_STATE["why"] = "выключено"
         return None
     want = STEM_BACKEND
@@ -998,6 +1019,7 @@ def stem_backend():
         try:
             import audio_separator  # noqa: F401
             import onnxruntime  # noqa: F401
+            import audioread  # noqa: F401
             _STEM_STATE["backend"] = "audio_separator"
             LOG.info(f"[i] стемы: audio_separator в текущем python "
                      f"(onnxruntime {getattr(onnxruntime, '__version__', '?')})")
@@ -1010,7 +1032,7 @@ def stem_backend():
                 _STEM_STATE["py"] = str(py)
                 LOG.info(f"[i] стемы: audio_separator через внешний python {py}")
                 return "audio_separator"
-            _STEM_STATE["why"] += f"; {py}: нет audio_separator/onnxruntime"
+            _STEM_STATE["why"] += f"; {py}: нет audio_separator/onnxruntime/audioread"
     if want in ("auto", "demucs"):
         try:
             import demucs  # noqa: F401
@@ -1019,14 +1041,23 @@ def stem_backend():
             return "demucs"
         except Exception as e:  # noqa: BLE001
             _STEM_STATE["why"] = (_STEM_STATE["why"] + f"; demucs: {e}").strip("; ")
-    LOG.warning(f"[!] разделение вокала недоступно ({_STEM_STATE['why']}) - работаю по оригиналу. "
-                f"Поставь в .venv-stems: pip install audio-separator onnxruntime "
-                f"(или pip install demucs)")
     return None
 
 
+def require_stems():
+    """Строгий режим: без стемов не подменяем вокал оригиналом с музыкой."""
+    if not USE_STEMS:
+        return
+    if stem_backend() is None:
+        raise SystemExit(
+            f"[!] разделение вокала включено, но недоступно: {_STEM_STATE['why']}\n"
+            f"    Установи зависимости: pip install -r requirements.txt "
+            f"(или pip install audio-separator onnxruntime audioread).\n"
+            f"    Либо запусти явно без стемов: --no-stems (звук будет с музыкой).")
+
+
 def stems_active():
-    return bool(USE_STEMS and not _STEM_DISABLED and stem_backend() is not None)
+    return bool(USE_STEMS and stem_backend() is not None)
 
 
 def _stem_cache_path(key):
@@ -1132,7 +1163,7 @@ def separate_file(inp, outdir):
 
 def get_stem_window(f, a, b):
     """Вокальное окно вокруг слова [a,b]: (x float32, win_start, sr) или None."""
-    global _STEM_FAILS, _STEM_DISABLED
+    global _STEM_FAILS
     if not stems_active():
         return None
     src = resolve_video(f, quiet=True)
@@ -1154,6 +1185,8 @@ def get_stem_window(f, a, b):
         ).hexdigest()
     except OSError as e:
         LOG.warning(f"[!] не смог получить размер/время файла {src.name}: {e}")
+        return None
+    if key in _STEM_FAILED:
         return None
     wavp = _stem_cache_path(key)
     if wavp.exists():
@@ -1184,11 +1217,8 @@ def get_stem_window(f, a, b):
         return x, w0, SR
     except Exception as e:  # noqa: BLE001
         _STEM_FAILS += 1
+        _STEM_FAILED.add(key)
         LOG.warning(f"[!] стем не готов для {Path(f).name} [{w0:.1f}-{w1:.1f}]: {e}")
-        if _STEM_FAILS >= STEM_MAX_FAILS:
-            _STEM_DISABLED = True
-            LOG.warning(f"[!] разделение вокала отключено до конца запуска "
-                        f"после {_STEM_FAILS} ошибок подряд - дальше по оригиналу")
         return None
     finally:
         if tmpdir is not None:
@@ -1196,12 +1226,16 @@ def get_stem_window(f, a, b):
 
 
 def decode_ext(f, a, b):
-    """Аудио отрезка [a,b] из вокального стема (если доступен) или оригинала.
-    Возвращает (x float32, t0 - фактическое начало отрезка в секундах исходника)."""
+    """Аудио отрезка [a,b]: вокальный стем (строго) или оригинал при --no-stems.
+    Возвращает (x float32, t0 - фактическое начало отрезка в секундах исходника).
+    Если стем включён, но не готов - возвращаем пустой звук: кандидат отклоняется,
+    оригинал с музыкой вместо вокала не подставляется."""
     if b <= a:
         return np.zeros(0, np.float32), a
-    st = get_stem_window(f, a, b)
-    if st is not None:
+    if USE_STEMS:
+        st = get_stem_window(f, a, b)
+        if st is None:
+            return np.zeros(0, np.float32), a
         x, w0, sr = st
         i = max(0, min(len(x), int(round((a - w0) * sr))))
         j = max(i, min(len(x), int(round((b - w0) * sr))))
@@ -1224,6 +1258,7 @@ def _proc_params():
         "v": PROCESS_VER, "sr": SR, "lufs": CLIP_LUFS, "peak": PEAK_CEILING,
         "fade": FADE_S, "xf": SPLICE_CROSSFADE_S,
         "trim": [TRIM_WIN_S, TRIM_MARGIN, TRIM_REL], "minc": MIN_CLIP_S,
+        "qmin": [MIN_WORD_CLIP_S, MIN_CLIP_QUALITY, MIN_PHRASE_QUALITY],
         "keep": MIN_KEEP_RATIO, "side": MAX_SIDE_TRIM, "cut": SLICE_MAX_CUT_TRIM,
         "pmin": SPLICE_PIECE_MIN_S, "gain": MAX_GAIN_DB,
         "dur": [DUR_MIN_PER_LETTER, DUR_MAX_PER_LETTER, DUR_MIN_S, DUR_MAX_S, DUR_MIN_WORD_S],
@@ -1309,8 +1344,18 @@ def _compute_candidate(segs, n_letters, slice_side):
     y = join_parts(pieces) if is_splice else pieces[0]
     y = fade_edges(y)
     total = len(y) / float(SR)
-    if total < MIN_CLIP_S:
-        return None, f"итог: {total:.2f}с < {MIN_CLIP_S:.2f}с"
+    if n_letters is not None:
+        # одиночное слово (точное или приблизительное): короче порога - обрывок
+        if total < MIN_WORD_CLIP_S:
+            return None, f"итог: слово {total:.2f}с < {MIN_WORD_CLIP_S:.2f}с (обрывок)"
+        qmin = MIN_CLIP_QUALITY
+    else:
+        if total < MIN_CLIP_S:
+            return None, f"итог: фраза {total:.2f}с < {MIN_CLIP_S:.2f}с"
+        qmin = MIN_PHRASE_QUALITY
+    q = clip_quality(y)
+    if q < qmin:
+        return None, f"итог: качество {q:.2f} < {qmin:.2f} (много шума/музыки)"
     if n_letters:
         lo = max(DUR_MIN_S, DUR_MIN_PER_LETTER * n_letters)
         hi = min(DUR_MAX_S, max(DUR_MIN_WORD_S, DUR_MAX_PER_LETTER * n_letters))
@@ -1451,10 +1496,18 @@ class RunState:
         self.file_use = Counter()
         self.plan = []                    # list[Item]
         self.skipped = []
+        self.banned = set()               # (normkey(file), a, b) - отклонено ASR
+
+    def ban(self, segs):
+        for f, a, b in segs:
+            self.banned.add((normkey(f), round(float(a), 2), round(float(b), 2)))
 
     def conflicts(self, segs):
         for f, a, b in segs:
-            for ua, ub in self.used[normkey(f)]:
+            nk = normkey(f)
+            if (nk, round(float(a), 2), round(float(b), 2)) in self.banned:
+                return True
+            for ua, ub in self.used[nk]:
                 ov = min(b, ub) - max(a, ua)
                 if ov > OVERLAP_FRAC * min(b - a, ub - ua):
                     return True
@@ -1462,8 +1515,9 @@ class RunState:
 
     def commit(self, segs):
         for f, a, b in segs:
-            self.used[normkey(f)].append((a, b))
-            self.file_use[normkey(f)] += 1
+            nk = normkey(f)
+            self.used[nk].append((a, b))
+            self.file_use[nk] += 1
 
 
 _ROW_CACHE = {}
@@ -1818,22 +1872,27 @@ def splice_candidates(con, w, state, dry=False, limit=None):
 
 
 def phrase_candidates(con, words, state):
+    """Вхождения связной фразы из базы: подряд идущие слова одного файла
+    с паузами не больше PHRASE_MAX_GAP. Solo-оценка - только для лучших
+    PHRASE_SOLO_SCAN вхождений, остальные не декодируем зря."""
     if not USE_PHRASE:
         return []
     n = len(words)
-    out = []
+    if n < 2:
+        return []
+    raw = []
     seen = set()
-    for f, a, b, conf in word_rows(con, words[0], 80):
+    for f, a, b, conf in word_rows(con, words[0], 120):
         seq = con.execute(
-            "SELECT w, a, b, conf FROM words WHERE file=? AND a BETWEEN ? AND ? ORDER BY a",
-            (f, a - 0.01, a + 12.0)).fetchall()
+            "SELECT w, a, b, conf FROM words WHERE file=? AND a BETWEEN ? AND ? ORDER BY a, b",
+            (f, a - 0.01, a + PHRASE_WINDOW_S)).fetchall()
         for i in range(len(seq) - n + 1):
             chunk = seq[i:i + n]
+            if chunk[0][0] != words[0] or abs(chunk[0][1] - a) > 0.011:
+                continue
             if [c[0] for c in chunk] != words:
                 continue
             sa, sb = chunk[0][1], chunk[-1][2]
-            if abs(sa - a) > 0.011:
-                continue
             if any(chunk[j + 1][1] - chunk[j][2] > PHRASE_MAX_GAP for j in range(n - 1)):
                 continue
             if state.conflicts([(f, sa, sb)]):
@@ -1843,14 +1902,22 @@ def phrase_candidates(con, words, state):
                 continue
             seen.add(k)
             cmin = min(float(c[3]) for c in chunk)
-            if USE_SOLO:
-                pre, post = solo_metrics(con, f, sa, sb)
-            else:
-                pre, post = 0.0, 0.0
-            sc = cmin + SOLO_BONUS * solo_q(pre, post) - _occurrence_penalty(state, f)
-            out.append(Cand(" ".join(words), "phrase", [(f, sa, sb)], sc,
-                            f"conf={cmin:.2f} solo={pre:.2f}/{post:.2f}", n_letters=None,
-                            solo=solo_q(pre, post)))
+            raw.append((cmin - _occurrence_penalty(state, f), f, sa, sb, cmin))
+    if not raw:
+        return []
+    raw.sort(key=lambda r: (-r[0], r[1], r[2]))
+    out = []
+    for idx, (base, f, sa, sb, cmin) in enumerate(raw):
+        if idx < PHRASE_SOLO_SCAN and USE_SOLO:
+            pre, post = solo_metrics(con, f, sa, sb)
+            q = solo_q(pre, post)
+            note = f"conf={cmin:.2f} solo={pre:.2f}/{post:.2f}"
+        else:
+            q = 0.0
+            note = f"conf={cmin:.2f}"
+        sc = base + SOLO_BONUS * q
+        out.append(Cand(" ".join(words), "phrase", [(f, sa, sb)], sc, note,
+                        n_letters=None, solo=q))
     out.sort(key=lambda c: (-c.score, c.segs[0][0], c.segs[0][1]))
     return out[:CAND_LIMIT]
 
@@ -1989,6 +2056,107 @@ def print_plan(plan, skipped, toks, dry=False, rejected=None):
         LOG.info("[i] Отклонённые кандидаты: " + ", ".join(
             f"{k}={v}" for k, v in rejected.most_common()))
     return cov
+
+
+# ============================== ПРОВЕРКА ASR ===========================
+_ASR_MODEL = None
+_ASR_FAIL = None
+
+
+def _get_asr_model():
+    """Модель Vosk для проверки готового звука. None - проверка недоступна."""
+    global _ASR_MODEL, _ASR_FAIL
+    if _ASR_MODEL is not None:
+        return _ASR_MODEL
+    if _ASR_FAIL is not None:
+        return None
+    if not MODEL_DIR.exists():
+        _ASR_FAIL = f"нет модели Vosk: {MODEL_DIR}"
+        LOG.warning(f"[!] ASR-проверка пропущена: {_ASR_FAIL}")
+        return None
+    try:
+        from vosk import Model, SetLogLevel
+        SetLogLevel(-1)
+        _ASR_MODEL = Model(str(MODEL_DIR))
+    except Exception as e:  # noqa: BLE001
+        _ASR_FAIL = f"{type(e).__name__}: {e}"
+        LOG.warning(f"[!] ASR-проверка пропущена: не загрузилась модель Vosk ({_ASR_FAIL})")
+        return None
+    return _ASR_MODEL
+
+
+def asr_ready():
+    return _get_asr_model() is not None
+
+
+def asr_words(x, sr=SR):
+    """Распознать PCM float32: (текст, [(слово, start, end, conf)]) или None."""
+    model = _get_asr_model()
+    if model is None:
+        return None
+    try:
+        from vosk import KaldiRecognizer
+        x = np.asarray(x, dtype=np.float32)
+        if sr != 16000:
+            x = resample_linear(x, sr, 16000)
+        rec = KaldiRecognizer(model, 16000)
+        rec.SetWords(True)
+        pcm = (np.clip(x, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+        texts = []
+        words = []
+
+        def take(js):
+            try:
+                d = json.loads(js)
+            except Exception:  # noqa: BLE001
+                return
+            for w in d.get("result", []):
+                try:
+                    words.append((str(w["word"]).lower().replace("ё", "е"),
+                                  float(w["start"]), float(w["end"]),
+                                  float(w.get("conf", 0.0))))
+                except (KeyError, TypeError, ValueError):
+                    pass
+            t = str(d.get("text", "")).strip()
+            if t:
+                texts.append(t)
+
+        step = 16000 * 2  # 0.5 с
+        for i in range(0, len(pcm), step):
+            if rec.AcceptWaveform(pcm[i:i + step]):
+                take(rec.Result())
+        take(rec.FinalResult())
+        return " ".join(texts), words
+    except Exception as e:  # noqa: BLE001
+        LOG.warning(f"[!] ASR не сработал: {type(e).__name__}: {e}")
+        return None
+
+
+def asr_slot_mismatches(words, items, frames_list):
+    """Сравнить распознанные слова в слоте каждого фрагмента с ожидаемым текстом."""
+    mism = []
+    pos = 0
+    for it, fr in zip(items, frames_list):
+        start = pos / float(SR)
+        end = start + len(it.audio) / float(SR)
+        slot_rec = [w for w, s, e, _c in words
+                    if start - 0.03 <= (s + e) / 2.0 <= end + 0.03]
+        exp = tokenize(it.text)
+        rec = tokenize(" ".join(slot_rec))
+        ratio = difflib.SequenceMatcher(None, exp, rec).ratio() if exp else 1.0
+        if ratio < ASR_MIN_RATIO:
+            mism.append({"item": it, "ratio": ratio, "rec": " ".join(slot_rec)})
+        pos += fr * SAMPLES_PER_FRAME
+    return mism
+
+
+def verify_plan_asr(full, plan, frames_list):
+    """Прогон Vosk по собранному звуку плана. None - ASR недоступен."""
+    res = asr_words(full)
+    if res is None:
+        return None
+    _text, words = res
+    return asr_slot_mismatches(words, plan, frames_list)
 
 
 # ============================== ТАЙМЛАЙН / ВИДЕО ==========================
@@ -2310,8 +2478,9 @@ def cmd_build(args):
         LOG.error("[!] пустой текст")
         return 2
     LOG.info(f"[i] текст: {len(toks)} слов")
+    require_stems()
     if not stems_active():
-        LOG.info("[i] стемы: выключены или недоступны - звук берётся из оригинала")
+        LOG.info("[i] стемы: выключены (--no-stems) - звук берётся из оригинала вместе с музыкой")
     else:
         LOG.info(f"[i] стемы: {stem_backend()} ({STEM_MODEL if stem_backend() == 'audio_separator' else DEMUCS_MODEL}), "
                  f"отделение лениво по кускам, кэш в {CACHE / 'stems'}")
@@ -2379,6 +2548,46 @@ def cmd_build(args):
             plan = plan_text(con, toks, state, dry=False, stats=stats)
             cov = coverage(plan, toks)
 
+    # ---------------- проверка плана распознаванием + перепланирование ----
+    if not args.dry_run and plan:
+        if ASR_VERIFY and asr_ready():
+            for attempt in range(ASR_RETRIES + 1):
+                _full_chk, _frames_chk, _ = make_timeline(plan)
+                mism = verify_plan_asr(_full_chk, plan, _frames_chk)
+                if mism is None:
+                    break
+                if not mism:
+                    LOG.info(f"[i] ASR-проверка плана: все {len(plan)} фрагментов совпали с текстом")
+                    break
+                bad_txt = "; ".join(f"'{m['item'].text}' -> '{m['rec']}' ({m['ratio']:.0%})"
+                                    for m in mism[:10])
+                if attempt >= ASR_RETRIES:
+                    LOG.warning(f"[!] ASR: после {ASR_RETRIES} перепланирований не совпали "
+                                f"{len(mism)} фрагм.: {bad_txt}")
+                    bad_items = {id(m["item"]) for m in mism}
+                    keep = [it for it in plan if id(it) not in bad_items]
+                    for it in plan:
+                        if id(it) in bad_items:
+                            state.skipped.extend(tokenize(it.text))
+                    state.plan = keep
+                    plan = keep
+                    cov = coverage(plan, toks)
+                    LOG.warning(f"[!] Исключено по ASR фрагментов: {len(bad_items)}; "
+                                f"покрытие теперь {cov:.0%}")
+                    break
+                LOG.warning(f"[!] ASR-проверка (попытка {attempt + 1}/{ASR_RETRIES + 1}): "
+                            f"не совпали {len(mism)} фрагм.: {bad_txt} - перепланирую")
+                for m in mism:
+                    state.ban(m["item"].segs)
+                banned = state.banned
+                state = RunState()
+                state.banned = banned
+                stats = PlanStats()
+                plan = plan_text(con, toks, state, dry=False, stats=stats)
+                cov = coverage(plan, toks)
+                if not plan:
+                    break
+
     print_plan(plan, state.skipped, toks, dry=args.dry_run, rejected=stats.rejected)
     if args.dry_run or args.plan_only:
         LOG.info(f"[i] Время: {time.time() - t_start:.0f}с")
@@ -2433,6 +2642,35 @@ def cmd_build(args):
     if not master_audio(raw_wav, final_wav, total_dur):
         LOG.error("[!] не удалось финализировать звук")
         return 1
+
+    # 2.5) итоговая проверка распознаванием (что реально слышно)
+    if ASR_VERIFY:
+        fx = read_wav_f32(final_wav)
+        fres = asr_words(fx) if fx is not None else None
+        if fres is not None:
+            rec_text, rec_words = fres
+            exp_toks = tokenize(" ".join(it.text for it in items))
+            rec_toks = tokenize(rec_text)
+            sim = difflib.SequenceMatcher(None, exp_toks, rec_toks).ratio()
+            fmism = asr_slot_mismatches(rec_words, items, frames_list)
+            lines = [f"ОЖИДАЛОСЬ: {' '.join(exp_toks)}",
+                     f"РАСПОЗНАНО: {rec_text}",
+                     f"СХОДСТВО: {sim:.0%}",
+                     f"НЕ СОВПАЛО ФРАГМЕНТОВ: {len(fmism)}"]
+            for m in fmism:
+                it = m["item"]
+                lines.append(f"  [{it.kind}] '{it.text}' -> '{m['rec']}' ({m['ratio']:.0%})")
+            try:
+                (od / "asr.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            except OSError as e:
+                LOG.warning(f"[!] не смог записать asr.txt: {e}")
+            LOG.info(f"[i] ASR итог: сходство {sim:.0%}; распознано: {rec_text}")
+            if fmism:
+                LOG.warning(f"[!] ASR: не совпало фрагментов {len(fmism)}: " + "; ".join(
+                    f"'{m['item'].text}' -> '{m['rec']}' ({m['ratio']:.0%})" for m in fmism[:10]))
+            if sim < ASR_MIN_RATIO:
+                LOG.warning(f"[!] ASR: сходство {sim:.0%} ниже порога {ASR_MIN_RATIO:.0%} - "
+                            f"проверь план и качество исходных реплик")
 
     # 3) дорожка прослушивания
     if args.listen or args.listen_only:
@@ -2564,7 +2802,7 @@ def build_parser():
     p.add_argument("--db", metavar="ПУТЬ",
                    help=f"файл базы слов (по умолчанию {DB})")
     p.add_argument("--create-db", action="store_true",
-                   help="разрешить создать новую пустую базу, если файла нет")
+                   help="разрешить приблизительные куски: похожие словоформы (stem), срезы и склейку из кусков; включается только явно и проверяется ASR")
     p.add_argument("--exclude", action="append", default=None, metavar="ПОДСТРОКА",
                    help="не считать источником пути, содержащие подстроку (можно несколько раз)")
     p.add_argument("--dry-run", action="store_true",
@@ -2581,7 +2819,9 @@ def build_parser():
     p.add_argument("--listen-max", type=int, default=None,
                    help=f"сколько серий максимум дослушать за запуск (по умолчанию {MAX_FILES_PER_RUN})")
     p.add_argument("--no-autolisten", action="store_true", help="не дослушивать новые серии")
-    p.add_argument("--no-stems", action="store_true", help="не отделять вокал от музыки (быстрее)")
+    p.add_argument("--no-stems", action="store_true", help="не отделять вокал от музыки (быстрее, звук с музыкой)")
+    p.add_argument("--allow-approx", action="store_true",
+                   help="включить похожие формы (stem), срезы и склейку из кусков; только явно, проверяется ASR")
     p.add_argument("--no-cache", action="store_true", help="не читать и не писать кэш звука")
     p.add_argument("--no-splice", action="store_true", help="отключить сборку слов из кусков")
     p.add_argument("--no-open", action="store_true", help="не открывать результат автоматически")
@@ -2636,6 +2876,7 @@ def parse_and_run(argv):
 
 def run_with_paths(args, fn):
     global VIDEO_ROOT, EXCLUDE_PATTERNS, DB, DB_ALLOW_CREATE
+    global USE_STEMS, USE_STEM, USE_SLICE, USE_SPLICE, USE_CACHE
     v = getattr(args, "videos", None)
     if v:
         VIDEO_ROOT = Path(v).expanduser().resolve()
@@ -2647,6 +2888,16 @@ def run_with_paths(args, fn):
     ex = getattr(args, "exclude", None)
     if ex:
         EXCLUDE_PATTERNS = tuple(EXCLUDE_PATTERNS) + tuple(p for p in ex if p)
+    if getattr(args, "no_stems", False):
+        USE_STEMS = False
+    if getattr(args, "allow_approx", False):
+        USE_STEM = True
+        USE_SLICE = True
+        USE_SPLICE = True
+    if getattr(args, "no_splice", False):
+        USE_SPLICE = False
+    if getattr(args, "no_cache", False):
+        USE_CACHE = False
     return fn()
 
 

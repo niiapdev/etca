@@ -1,10 +1,9 @@
 numpy>=1.24
 
-# распознавание речи для дослушивания новых серий (index / автодослушивание)
+# распознавание речи для индексации новых серий (index / дослушивание)
 vosk>=0.3.45
 
-# опционально: чистый вокал без музыки (что-то одно из двух)
-# audio-separator[gpu] не нужен — только CPU
-# audio-separator
-# onnxruntime
-# demucs
+# разделение вокала от музыки (только CPU; audio-separator[gpu] не нужен)
+audio-separator
+onnxruntime
+audioread
